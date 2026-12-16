@@ -20,18 +20,26 @@ import (
 )
 
 // fakeRemote is a RemoteCache whose Put reads putRead bytes of the body and
-// then returns putErr.
+// then returns putErr. Get returns getOutput as getOutputID, or a miss when
+// getOutputID is empty.
 type fakeRemote struct {
-	putRead int64
-	putErr  error
-	puts    int
+	putRead     int64
+	putErr      error
+	puts        int
+	getOutputID string
+	getOutput   string
+	gets        int
 }
 
 func (f *fakeRemote) Kind() string                { return "fake-remote" }
 func (f *fakeRemote) Start(context.Context) error { return nil }
 func (f *fakeRemote) Close() error                { return nil }
 func (f *fakeRemote) Get(context.Context, string) (string, int64, io.ReadCloser, error) {
-	return "", 0, nil, nil
+	f.gets++
+	if f.getOutputID == "" {
+		return "", 0, nil, nil
+	}
+	return f.getOutputID, int64(len(f.getOutput)), io.NopCloser(strings.NewReader(f.getOutput)), nil
 }
 
 func (f *fakeRemote) Put(_ context.Context, _, _ string, _ int64, body io.Reader) error {
@@ -42,10 +50,10 @@ func (f *fakeRemote) Put(_ context.Context, _, _ string, _ int64, body io.Reader
 	return f.putErr
 }
 
-func newTestCombinedCache(t *testing.T, remote RemoteCache) (LocalCache, *SimpleDiskCache) {
+func newTestCombinedCache(t *testing.T, remote RemoteCache, remoteReadOnly bool) (LocalCache, *SimpleDiskCache) {
 	t.Helper()
 	disk := NewSimpleDiskCache(false, t.TempDir())
-	cache := NewCombinedCache(disk, remote, false)
+	cache := NewCombinedCache(disk, remote, false, remoteReadOnly)
 	require.NoError(t, cache.Start(context.Background()))
 	t.Cleanup(func() { _ = cache.Close() })
 	return cache, disk
@@ -77,7 +85,7 @@ func TestCombinedCachePut(t *testing.T) {
 		{"remote put fails with no read", &fakeRemote{putErr: errRemote}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cache, disk := newTestCombinedCache(t, tt.remote)
+			cache, disk := newTestCombinedCache(t, tt.remote, false)
 			_, err := cache.Put(ctx, "a1", "b2", size, strings.NewReader(body))
 			require.NoError(t, err)
 			assert.Equal(t, 1, tt.remote.puts)
@@ -87,7 +95,7 @@ func TestCombinedCachePut(t *testing.T) {
 
 	t.Run("body read error stores no partial entry", func(t *testing.T) {
 		errRead := errors.New("read failed")
-		cache, disk := newTestCombinedCache(t, &fakeRemote{putRead: size})
+		cache, disk := newTestCombinedCache(t, &fakeRemote{putRead: size}, false)
 		src := io.MultiReader(strings.NewReader(body[:3]), iotest.ErrReader(errRead))
 		_, err := cache.Put(ctx, "a1", "b2", size, src)
 		assert.ErrorIs(t, err, errRead)
@@ -98,10 +106,28 @@ func TestCombinedCachePut(t *testing.T) {
 
 	t.Run("disk put error is returned when the remote put fails too", func(t *testing.T) {
 		// The disk cache rejects an empty outputID before it reads the body.
-		cache, _ := newTestCombinedCache(t, &fakeRemote{putErr: errRemote})
+		cache, _ := newTestCombinedCache(t, &fakeRemote{putErr: errRemote}, false)
 		_, err := cache.Put(ctx, "a1", "", size, strings.NewReader(body))
 		assert.Error(t, err)
 	})
+}
+
+func TestCombinedCacheRemoteReadOnly(t *testing.T) {
+	ctx := context.Background()
+	remote := &fakeRemote{putRead: 11, getOutputID: "c3", getOutput: "from remote"}
+	cache, disk := newTestCombinedCache(t, remote, true)
+
+	_, err := cache.Put(ctx, "a1", "b2", 11, strings.NewReader("hello world"))
+	require.NoError(t, err)
+	assert.Zero(t, remote.puts)
+	assertDiskEntry(t, disk, "a1", "b2", "hello world")
+
+	// A local miss still reads from the remote cache.
+	outputID, _, err := cache.Get(ctx, "d4")
+	require.NoError(t, err)
+	assert.Equal(t, 1, remote.gets)
+	assert.Equal(t, "c3", outputID)
+	assertDiskEntry(t, disk, "d4", "c3", "from remote")
 }
 
 // The server answers before it reads the body, so net/http can return from
@@ -111,7 +137,7 @@ func TestCombinedCachePutHTTPEarlyResponse(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	t.Cleanup(srv.Close)
-	cache, disk := newTestCombinedCache(t, NewHttpCache(srv.URL, false))
+	cache, disk := newTestCombinedCache(t, NewHttpCache(srv.URL, false), false)
 
 	ctx := context.Background()
 	for i := range 20 {

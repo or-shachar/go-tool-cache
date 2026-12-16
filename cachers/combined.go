@@ -20,17 +20,21 @@ type CombinedCache struct {
 	remoteCache RemoteCache
 	putsMetrics *timeKeeper
 	getsMetrics *timeKeeper
+
+	// remoteReadOnly turns off remote puts: Put writes only the local cache.
+	remoteReadOnly bool
 }
 
 var _ LocalCache = &CombinedCache{}
 
-func NewCombinedCache(localCache LocalCache, remoteCache RemoteCache, verbose bool) LocalCache {
+func NewCombinedCache(localCache LocalCache, remoteCache RemoteCache, verbose, remoteReadOnly bool) LocalCache {
 	cache := &CombinedCache{
-		verbose:     verbose,
-		localCache:  localCache,
-		remoteCache: remoteCache,
-		putsMetrics: newTimeKeeper(),
-		getsMetrics: newTimeKeeper(),
+		verbose:        verbose,
+		localCache:     localCache,
+		remoteCache:    remoteCache,
+		putsMetrics:    newTimeKeeper(),
+		getsMetrics:    newTimeKeeper(),
+		remoteReadOnly: remoteReadOnly,
 	}
 	if verbose {
 		cache.localCache = NewLocalCacheStates(localCache)
@@ -56,6 +60,9 @@ func (l *CombinedCache) Start(ctx context.Context) error {
 	}
 	l.putsMetrics.Start(ctx)
 	l.getsMetrics.Start(ctx)
+	if l.verbose && l.remoteReadOnly {
+		log.Printf("[%s]\tread-only mode: remote puts are off", l.remoteCache.Kind())
+	}
 	return nil
 }
 
@@ -108,16 +115,19 @@ func (l *CombinedCache) Put(ctx context.Context, actionID, outputID string, size
 		guard = &guardedReader{r: io.TeeReader(body, pw)}
 		putBody = guard
 	}
-	// tolerate remote write errors
-	_, remoteErr := l.putsMetrics.DoWithMeasure(size, func() (string, error) {
-		e := l.remoteCache.Put(ctx, actionID, outputID, size, putBody)
-		return "", e
-	})
+	var remoteErr error
+	if !l.remoteReadOnly {
+		// tolerate remote write errors
+		_, remoteErr = l.putsMetrics.DoWithMeasure(size, func() (string, error) {
+			e := l.remoteCache.Put(ctx, actionID, outputID, size, putBody)
+			return "", e
+		})
+	}
 	if guard != nil {
 		// The remote Put can return before it reads the whole body, for
-		// example on an error. Stop its reads, then copy the rest so that
-		// the disk Put gets all of it, or pass a read error on so that the
-		// disk Put fails.
+		// example on an error, and in read-only mode it does not run. Stop
+		// its reads, then copy the rest so that the disk Put gets all of it,
+		// or pass a read error on so that the disk Put fails.
 		guard.stop()
 		_, err := io.Copy(io.Discard, guard.r)
 		_ = pw.CloseWithError(err)

@@ -96,6 +96,23 @@ func TestMaybeHttpCache(t *testing.T) {
 	})
 }
 
+func TestRemoteReadOnlyFromEnv(t *testing.T) {
+	for v, want := range map[string]bool{
+		"":      false,
+		"0":     false,
+		"false": false,
+		"yes":   false,
+		" true": false,
+		"1":     true,
+		"true":  true,
+		"TRUE":  true,
+		"True":  true,
+	} {
+		env := &mapEnv{m: map[string]string{envVarRemoteReadOnly: v}}
+		assert.Equal(t, want, remoteReadOnlyFromEnv(env), "%s=%q", envVarRemoteReadOnly, v)
+	}
+}
+
 func TestMaybeGCSCache(t *testing.T) {
 	t.Run("returns (nil, nil) when bucket is unset (GCS not configured)", func(t *testing.T) {
 		client, err := maybeGCSCache(context.TODO(), &mapEnv{m: map[string]string{}})
