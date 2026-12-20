@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -19,17 +20,21 @@ type CombinedCache struct {
 	remoteCache RemoteCache
 	putsMetrics *timeKeeper
 	getsMetrics *timeKeeper
+
+	// remoteReadOnly turns off remote puts: Put writes only the local cache.
+	remoteReadOnly bool
 }
 
 var _ LocalCache = &CombinedCache{}
 
-func NewCombinedCache(localCache LocalCache, remoteCache RemoteCache, verbose bool) LocalCache {
+func NewCombinedCache(localCache LocalCache, remoteCache RemoteCache, verbose, remoteReadOnly bool) LocalCache {
 	cache := &CombinedCache{
-		verbose:     verbose,
-		localCache:  localCache,
-		remoteCache: remoteCache,
-		putsMetrics: newTimeKeeper(),
-		getsMetrics: newTimeKeeper(),
+		verbose:        verbose,
+		localCache:     localCache,
+		remoteCache:    remoteCache,
+		putsMetrics:    newTimeKeeper(),
+		getsMetrics:    newTimeKeeper(),
+		remoteReadOnly: remoteReadOnly,
 	}
 	if verbose {
 		cache.localCache = NewLocalCacheStates(localCache)
@@ -55,6 +60,9 @@ func (l *CombinedCache) Start(ctx context.Context) error {
 	}
 	l.putsMetrics.Start(ctx)
 	l.getsMetrics.Start(ctx)
+	if l.verbose && l.remoteReadOnly {
+		log.Printf("[%s]\tread-only mode: remote puts are off", l.remoteCache.Kind())
+	}
 	return nil
 }
 
@@ -90,24 +98,43 @@ func (l *CombinedCache) Put(ctx context.Context, actionID, outputID string, size
 		}
 		var err2 error
 		diskPath, err2 = l.localCache.Put(ctx, actionID, outputID, size, putBody)
+		// If the disk Put returned before the end of the body, fail the
+		// writes that are left instead of blocking them.
+		_ = pr.CloseWithError(err2)
 		return err2
 	})
 
 	var putBody io.Reader
+	var guard *guardedReader
 	if size == 0 {
 		// Special case the empty file so NewRequest sets "Content-Length: 0",
 		// as opposed to thinking we didn't set it and not being able to sniff its size
 		// from the type.
 		putBody = bytes.NewReader(nil)
 	} else {
-
-		putBody = io.TeeReader(body, pw)
+		guard = &guardedReader{r: io.TeeReader(body, pw)}
+		putBody = guard
 	}
-	// tolerate remote write errors
-	_, _ = l.putsMetrics.DoWithMeasure(size, func() (string, error) {
-		e := l.remoteCache.Put(ctx, actionID, outputID, size, putBody)
-		return "", e
-	})
+	var remoteErr error
+	if !l.remoteReadOnly {
+		// tolerate remote write errors
+		_, remoteErr = l.putsMetrics.DoWithMeasure(size, func() (string, error) {
+			e := l.remoteCache.Put(ctx, actionID, outputID, size, putBody)
+			return "", e
+		})
+	}
+	if guard != nil {
+		// The remote Put can return before it reads the whole body, for
+		// example on an error, and in read-only mode it does not run. Stop
+		// its reads, then copy the rest so that the disk Put gets all of it,
+		// or pass a read error on so that the disk Put fails.
+		guard.stop()
+		_, err := io.Copy(io.Discard, guard.r)
+		_ = pw.CloseWithError(err)
+	}
+	if remoteErr != nil && l.verbose {
+		log.Printf("[%s]\tput error: %v", l.remoteCache.Kind(), remoteErr)
+	}
 	_ = pw.Close()
 	if err := wg.Wait(); err != nil {
 		log.Printf("[%s]\terror: %v", l.localCache.Kind(), err)
@@ -115,6 +142,32 @@ func (l *CombinedCache) Put(ctx context.Context, actionID, outputID string, size
 	}
 	return diskPath, nil
 
+}
+
+// guardedReader passes reads to r until stop is called; after that, Read
+// returns io.ErrClosedPipe. A remote Put can return while another goroutine
+// still reads its body (net/http can return the response before it has sent
+// the whole request body). When stop returns, no such read is in progress and
+// none can start, so the caller can read r safely.
+type guardedReader struct {
+	mu      sync.Mutex
+	r       io.Reader
+	stopped bool
+}
+
+func (g *guardedReader) Read(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return 0, io.ErrClosedPipe
+	}
+	return g.r.Read(p)
+}
+
+func (g *guardedReader) stop() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
 }
 
 func (l *CombinedCache) Close() error {

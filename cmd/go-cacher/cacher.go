@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"cloud.google.com/go/storage"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -56,6 +57,11 @@ const (
 	// HTTP cache - optional cache server HTTP prefix (scheme and authority only);
 	envVarHttpCacheServerBase = "GOCACHE_HTTP_SERVER_BASE"
 
+	// Remote read-only mode. When "1" or "true" (any case), the cacher reads
+	// from the remote cache but writes only the local disk cache. This is the
+	// default of the -remote-read-only flag.
+	envVarRemoteReadOnly = "GOCACHE_REMOTE_READ_ONLY"
+
 	// Metrics CSV output. When set to a file path, the cacher writes one
 	// CSV row per Counts-bearing layer in the cache chain at exit. The
 	// file is overwritten; point at per-run filenames (e.g. $CI_JOB_ID.csv)
@@ -64,7 +70,9 @@ const (
 )
 
 var (
-	verbose = flag.Bool("verbose", false, "be verbose")
+	verbose        = flag.Bool("verbose", false, "be verbose")
+	remoteReadOnly = flag.Bool("remote-read-only", remoteReadOnlyFromEnv(osEnv{}),
+		"read from the remote cache but never write to it (default from $"+envVarRemoteReadOnly+")")
 )
 
 type Env interface {
@@ -162,6 +170,11 @@ func maybeGCSCache(ctx context.Context, env Env) (cachers.RemoteCache, error) {
 	return cachers.NewGCSCache(client, bucket, getCacheKey(env), *verbose), nil
 }
 
+func remoteReadOnlyFromEnv(env Env) bool {
+	v := env.Get(envVarRemoteReadOnly)
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func getCacheKey(env Env) string {
 	if cacheKey := env.Get(envVarCacheKey); cacheKey != "" {
 		return cacheKey
@@ -194,7 +207,7 @@ func getCache(ctx context.Context, env Env, verbose bool) cachers.LocalCache {
 	wantStats := verbose || env.Get(envVarMetricsCSV) != ""
 
 	if remote != nil {
-		return cachers.NewCombinedCache(local, remote, wantStats)
+		return cachers.NewCombinedCache(local, remote, wantStats, *remoteReadOnly)
 	}
 	if wantStats {
 		return cachers.NewLocalCacheStates(local)
