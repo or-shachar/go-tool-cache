@@ -19,13 +19,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeRemote is a RemoteCache whose Put reads putRead bytes of the body and
-// then returns putErr. Get returns getOutput as getOutputID, or a miss when
-// getOutputID is empty.
+// fakeRemote is a RemoteCache whose Put reads putRead bytes of the body into
+// got and then returns putErr; putRes records what Put returned. Get returns
+// getOutput as getOutputID, or a miss when getOutputID is empty.
 type fakeRemote struct {
 	putRead     int64
 	putErr      error
 	puts        int
+	got         bytes.Buffer
+	putRes      error
 	getOutputID string
 	getOutput   string
 	gets        int
@@ -44,10 +46,12 @@ func (f *fakeRemote) Get(context.Context, string) (string, int64, io.ReadCloser,
 
 func (f *fakeRemote) Put(_ context.Context, _, _ string, _ int64, body io.Reader) error {
 	f.puts++
-	if _, err := io.CopyN(io.Discard, body, f.putRead); err != nil {
-		return err
+	_, err := io.CopyN(&f.got, body, f.putRead)
+	if err == nil {
+		err = f.putErr
 	}
-	return f.putErr
+	f.putRes = err
+	return err
 }
 
 func newTestCombinedCache(t *testing.T, remote RemoteCache, remoteReadOnly bool) (LocalCache, *SimpleDiskCache) {
@@ -77,18 +81,21 @@ func TestCombinedCachePut(t *testing.T) {
 	errRemote := errors.New("remote put failed")
 
 	for _, tt := range []struct {
-		name   string
-		remote *fakeRemote
+		name       string
+		remote     *fakeRemote
+		wantRemote string
 	}{
-		{"remote put succeeds", &fakeRemote{putRead: size}},
-		{"remote put fails after a partial read", &fakeRemote{putRead: 3, putErr: errRemote}},
-		{"remote put fails with no read", &fakeRemote{putErr: errRemote}},
+		{"remote put succeeds", &fakeRemote{putRead: size}, body},
+		{"remote put fails after a partial read", &fakeRemote{putRead: 3, putErr: errRemote}, body[:3]},
+		{"remote put fails with no read", &fakeRemote{putErr: errRemote}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cache, disk := newTestCombinedCache(t, tt.remote, false)
 			_, err := cache.Put(ctx, "a1", "b2", size, strings.NewReader(body))
 			require.NoError(t, err)
 			assert.Equal(t, 1, tt.remote.puts)
+			assert.Equal(t, tt.wantRemote, tt.remote.got.String(), "bytes the remote Put read")
+			assert.Equal(t, tt.remote.putErr, tt.remote.putRes, "result of the remote Put")
 			assertDiskEntry(t, disk, "a1", "b2", body)
 		})
 	}
